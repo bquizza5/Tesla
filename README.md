@@ -1,7 +1,9 @@
 # Tesla Solar Broker
 
-Tiny Next.js site whose only job is to run the Tesla Fleet API OAuth flow
-and hand the resulting credentials to a home solar controller (NUC) once.
+Tiny Next.js site whose only job is to start the Tesla Fleet API OAuth
+flow and hand the resulting **auth code** to a home solar controller (NUC)
+once. The website never holds `client_secret` and never sees any tokens —
+the NUC does the code-for-token exchange itself.
 
 After the flow, the NUC holds `client_id`, `client_secret`, and the rotating
 refresh token, and refreshes Tesla access tokens itself. **This site can be
@@ -13,23 +15,28 @@ need to re-authorize.
 ```
 Browser ──► /api/auth/login ──► auth.tesla.com ──► /redirect
                                                          │
-                                            renders credentials.json
+                                            displays auth code + curl
                                                          │
-                                          Copy / Download → NUC
+                                              copy / paste → NUC
                                                          │
-        NUC ──refresh_token──► fleet-auth.prd.vn.cloud.tesla.com/token
-        NUC ◄─── new access_token + new refresh_token ───
+        NUC ──code + client_secret──► fleet-auth.prd.vn.cloud.tesla.com/token
+        NUC ◄──── access_token + refresh_token ────
+                                                         │
+        NUC ──refresh_token──► /token (rotates on every call)
+        NUC ◄── new access_token + new refresh_token ───
 ```
 
-The site itself stores nothing.
+The website holds nothing secret. Only `client_id` and `redirect_uri` —
+both non-sensitive.
 
 ## One-time setup
 
 ### 1. On developer.tesla.com
 
-- App registered. Note `client_id` and `client_secret`.
-- **Allowed Origin**: your Netlify domain (e.g. `https://yourapp.netlify.app`).
-- **Allowed Redirect URI**: `https://yourapp.netlify.app/redirect`.
+- App registered. Note `client_id` and `client_secret` — `client_secret`
+  goes on the NUC only.
+- **Allowed Origin**: your Netlify domain (e.g. `https://www.example.dev`).
+- **Allowed Redirect URI**: `https://www.example.dev/redirect`.
 
 ### 2. Public key
 
@@ -43,24 +50,24 @@ openssl ec -in tesla-private.pem -pubout -out com.tesla.3p.public-key.pem
 
 Drop `com.tesla.3p.public-key.pem` into `public/.well-known/appspecific/`
 and commit it. After it deploys, register the partner account once via
-`POST /api/1/partner_accounts`. See Tesla's partner-endpoints docs.
+`POST /api/1/partner_accounts`.
 
-> Note: Tesla validates command signatures against the *registered* public
-> key, not by re-fetching the URL on every command. But the URL must be
-> reachable at registration time, so don't pause the site until you've
-> registered the partner account.
+> Tesla validates command signatures against the *registered* public key,
+> not by re-fetching the URL on every command. But the URL must be reachable
+> at registration time, so don't pause the site until you've registered the
+> partner account.
 
 ### 3. Netlify env vars
 
 In **Site settings → Environment variables**:
 
-| Var | Value |
-|---|---|
-| `TESLA_CLIENT_ID` | from developer.tesla.com |
-| `TESLA_CLIENT_SECRET` | from developer.tesla.com |
-| `TESLA_REDIRECT_URI` | `https://yourapp.netlify.app/redirect` |
-| `TESLA_AUDIENCE` | `https://fleet-api.prd.na.vn.cloud.tesla.com` (NA) |
-| `ALLOWED_TESLA_EMAILS` | your Tesla account email |
+| Var | Value | Secret? |
+|---|---|---|
+| `TESLA_CLIENT_ID` | from developer.tesla.com | not really |
+| `TESLA_REDIRECT_URI` | `https://www.example.dev/redirect` | no |
+
+That's it. **`TESLA_CLIENT_SECRET` is intentionally not on Netlify** — it
+lives on the NUC.
 
 ### 4. Netlify build settings
 
@@ -73,26 +80,28 @@ In **Site settings → Environment variables**:
 
 ### Initial authorization
 
-1. Open `https://yourapp.netlify.app/` and click **Authorize with Tesla**.
-2. Sign in with the Tesla account that owns the vehicle.
-3. The success page shows a one-time JSON bundle:
+1. On the NUC, set `TESLA_CLIENT_SECRET` in the home app's env (e.g.
+   `/etc/tesla-broker/secrets.env`, mode 600).
+2. Open `https://www.example.dev/` and click **Authorize with Tesla**.
+3. Sign in with the Tesla account that owns the vehicle.
+4. The success page shows the auth code and a pre-filled `curl` command.
+   **Tesla auth codes expire in ~30 seconds** — be ready to paste it.
+5. On the NUC, run the curl (or save `exchange.sh` and run it):
 
-   ```json
-   {
-     "client_id": "...",
-     "client_secret": "...",
-     "refresh_token": "...",
-     "audience": "https://fleet-api.prd.na.vn.cloud.tesla.com",
-     "scope": "openid offline_access vehicle_device_data vehicle_charging_cmds",
-     "token_endpoint": "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token",
-     "issued_at": 1714000000,
-     "email": "..."
-   }
+   ```sh
+   curl -X POST "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token" \
+     --data-urlencode "grant_type=authorization_code" \
+     --data-urlencode "client_id=<your client_id>" \
+     --data-urlencode "client_secret=$TESLA_CLIENT_SECRET" \
+     --data-urlencode "code=<from website>" \
+     --data-urlencode "audience=https://fleet-api.prd.na.vn.cloud.tesla.com" \
+     --data-urlencode "redirect_uri=https://www.example.dev/redirect"
    ```
 
-4. Click **Download credentials.json** (or **Copy JSON**) and move it onto
-   the NUC at e.g. `/etc/tesla-broker/credentials.json` mode 600.
-5. **Pause the Netlify site.** It's no longer needed.
+6. Tesla returns JSON with `access_token`, `refresh_token`, `expires_in`,
+   `id_token`. The NUC persists `refresh_token` (e.g.
+   `/var/lib/tesla-broker/refresh_token`, mode 600).
+7. **Pause the Netlify site.** It's no longer needed.
 
 ### Pausing the site on Netlify
 
@@ -102,13 +111,12 @@ when you need to re-authorize.
 
 ### NUC refresh flow (out of scope here)
 
-The home app reads `credentials.json` and POSTs to `token_endpoint` with:
-
 ```
+POST https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token
 grant_type=refresh_token
-client_id=<from credentials>
-client_secret=<from credentials>
-refresh_token=<from credentials>
+client_id=<from NUC config>
+client_secret=<from NUC env>
+refresh_token=<rotated value>
 scope=openid offline_access vehicle_device_data vehicle_charging_cmds
 ```
 
@@ -125,8 +133,8 @@ You'll need to re-run the OAuth flow if:
   3 months unused.
 - You revoke the app from your Tesla account.
 
-To re-auth: re-enable the Netlify site, repeat the flow, replace
-`credentials.json` on the NUC, pause the site again.
+To re-auth: re-enable the Netlify site, repeat the flow, replace the
+NUC's stored refresh token, pause the site again.
 
 ## Vehicle commands (out of scope here)
 
@@ -138,22 +146,22 @@ and sends signed commands through it. Lives in the home app repo.
 
 ```sh
 npm install
-cp .env.example .env.local   # fill in values; redirect URI must match Tesla
+cp .env.example .env.local   # only TESLA_CLIENT_ID and TESLA_REDIRECT_URI
 npm run dev
 ```
 
 ## Security notes
 
-- Site is stateless — no tokens at rest, no server-side credential storage.
-- After the OAuth flow completes, `client_secret` and `refresh_token` exist
-  only on the NUC and in your browser's tab (until you close it).
-- Strict CSP on the success page; nonce-gated inline script for copy/download.
-- HSTS, `noindex`/`X-Robots-Tag`, and `Cache-Control: no-store` on the
-  credentials page.
-- OAuth `state` cookie is HttpOnly, SameSite=Lax, scoped to `/api/auth`,
-  10-min TTL, constant-time comparison on validation.
-- Email allowlist on the callback prevents anyone else who hits the URL
-  from claiming credentials with their own Tesla account.
-- Threat note: someone who compromises your Netlify dashboard can read
-  `client_secret` from env vars and bind a new refresh token to a Tesla
-  account they control. Use a strong unique password + 2FA on Netlify.
+- The website holds **no secrets**. Compromising Netlify yields nothing
+  useful — `client_id` and `redirect_uri` are public values.
+- The auth code displayed on `/redirect` is useless without `client_secret`,
+  which is on the NUC. An attacker who somehow lands on that URL with their
+  own Tesla session sees a code that nothing they have can exchange.
+- Strict CSP on `/redirect` (nonce-gated inline script only).
+- HSTS, `X-Robots-Tag: noindex`, `Cache-Control: no-store` on the auth-code
+  page.
+- OAuth `state` cookie is HttpOnly, SameSite=Lax, 10-min TTL, constant-time
+  comparison on validation — prevents CSRF on the redirect.
+- The trust boundary is now the **NUC**: keep it patched, off the public
+  internet, and store `TESLA_CLIENT_SECRET` and the rotating refresh token
+  in mode-600 files owned by the service user.

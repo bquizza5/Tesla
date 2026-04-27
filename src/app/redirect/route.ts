@@ -1,8 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { randomBytes } from "node:crypto";
-import { config, TESLA_FLEET_AUTH_BASE } from "@/lib/config";
+import { config, SCOPES, TESLA_FLEET_AUTH_BASE } from "@/lib/config";
 import { constantTimeEqual } from "@/lib/crypto";
-import { decodeIdToken, exchangeCodeForTokens } from "@/lib/tesla";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -49,48 +48,79 @@ h1{margin-top:0}a{color:#58a6ff}</style></head>
   return htmlResponse(body, status, nonce, true);
 }
 
-function successPage(payload: object, email: string): NextResponse {
+function successPage(code: string): NextResponse {
   const nonce = randomBytes(16).toString("base64");
-  const json = JSON.stringify(payload, null, 2);
-  const body = `<!doctype html><html><head><meta charset="utf-8"><title>Authorized</title>
+  const tokenEndpoint = `${TESLA_FLEET_AUTH_BASE}/token`;
+  const audienceNote = "https://fleet-api.prd.na.vn.cloud.tesla.com (NA) — match the region the vehicle is in.";
+
+  const curl = `curl -X POST "${tokenEndpoint}" \\
+  --data-urlencode "grant_type=authorization_code" \\
+  --data-urlencode "client_id=${config.clientId}" \\
+  --data-urlencode "client_secret=$TESLA_CLIENT_SECRET" \\
+  --data-urlencode "code=${code}" \\
+  --data-urlencode "audience=https://fleet-api.prd.na.vn.cloud.tesla.com" \\
+  --data-urlencode "redirect_uri=${config.redirectUri}"`;
+
+  const body = `<!doctype html><html><head><meta charset="utf-8"><title>Auth code ready</title>
 <style>
-  body{font-family:system-ui;background:#0e1116;color:#e6edf3;padding:2rem;max-width:760px;margin:0 auto;line-height:1.5}
+  body{font-family:system-ui;background:#0e1116;color:#e6edf3;padding:2rem;max-width:820px;margin:0 auto;line-height:1.5}
   .ok{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:1.5rem}
-  h1{margin-top:0}
+  h1{margin-top:0}h2{font-size:1rem;margin:1.5rem 0 .5rem;color:#8b949e;text-transform:uppercase;letter-spacing:.05em}
   .muted{color:#8b949e;font-size:.9rem}
-  pre{background:#0a0d12;border:1px solid #30363d;border-radius:8px;padding:1rem;overflow:auto;font-size:.85rem;max-height:50vh}
+  .warn{background:#3a2a1d;border:1px solid #5a4528;border-radius:8px;padding:.75rem 1rem;margin:1rem 0;font-size:.9rem}
+  pre{background:#0a0d12;border:1px solid #30363d;border-radius:8px;padding:1rem;overflow:auto;font-size:.85rem;white-space:pre-wrap;word-break:break-all}
   code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,monospace}
-  .row{display:flex;gap:.5rem;margin:1rem 0;flex-wrap:wrap}
-  button{background:#1f6feb;color:#fff;border:0;padding:.6rem 1rem;border-radius:6px;font-weight:600;cursor:pointer;font-size:.9rem}
+  .row{display:flex;gap:.5rem;margin:.75rem 0;flex-wrap:wrap}
+  button{background:#1f6feb;color:#fff;border:0;padding:.5rem .9rem;border-radius:6px;font-weight:600;cursor:pointer;font-size:.85rem}
   button.secondary{background:#21262d;border:1px solid #30363d}
   button:hover{filter:brightness(1.1)}
-  .warn{background:#3a1d1d;border:1px solid #5a2828;border-radius:8px;padding:.75rem 1rem;margin:1rem 0;font-size:.9rem}
+  dl{display:grid;grid-template-columns:max-content 1fr;gap:.4rem 1rem;font-size:.9rem;margin:0}
+  dt{color:#8b949e}dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,monospace;word-break:break-all}
 </style></head>
 <body><div class="ok">
-<h1>Authorized as ${escapeHtml(email)}</h1>
-<p class="muted">Save the credentials below to the home controller. They will not be shown again — re-run the OAuth flow if you lose them.</p>
-<div class="warn"><strong>Single use:</strong> the refresh token rotates on every use. Whatever uses it next becomes the source of truth. Don't paste it into multiple places.</div>
-<pre id="cred"><code>${escapeHtml(json)}</code></pre>
+<h1>Auth code ready</h1>
+<div class="warn"><strong>Tesla auth codes expire in ~30 seconds.</strong> Run the curl on the NUC immediately. If it fails, click <a href="/" style="color:#ffb86c">Try again</a>.</div>
+
+<h2>Auth code</h2>
+<pre id="code"><code>${escapeHtml(code)}</code></pre>
+<div class="row"><button id="copy-code">Copy code</button></div>
+
+<h2>Exchange this on the NUC</h2>
+<p class="muted">Set <code>TESLA_CLIENT_SECRET</code> in the NUC's environment first, then run:</p>
+<pre id="curl"><code>${escapeHtml(curl)}</code></pre>
 <div class="row">
-  <button id="copy">Copy JSON</button>
-  <button id="download" class="secondary">Download credentials.json</button>
+  <button id="copy-curl">Copy curl</button>
+  <button id="download" class="secondary">Download exchange.sh</button>
 </div>
-<p class="muted">You can close this tab when finished. The site can be paused on Netlify until you need to re-authorize.</p>
+
+<h2>Reference</h2>
+<dl>
+  <dt>client_id</dt><dd>${escapeHtml(config.clientId)}</dd>
+  <dt>redirect_uri</dt><dd>${escapeHtml(config.redirectUri)}</dd>
+  <dt>scope</dt><dd>${escapeHtml(SCOPES.join(" "))}</dd>
+  <dt>token_endpoint</dt><dd>${escapeHtml(tokenEndpoint)}</dd>
+  <dt>audience</dt><dd>${escapeHtml(audienceNote)}</dd>
+</dl>
+
+<p class="muted" style="margin-top:1.5rem">After successful exchange, the NUC stores the returned <code>refresh_token</code>. The website never sees the tokens. You can pause Netlify now.</p>
 </div>
 <script nonce="${nonce}">
 (function(){
-  var json = document.getElementById('cred').textContent;
-  document.getElementById('copy').addEventListener('click', function(){
-    navigator.clipboard.writeText(json).then(function(){
-      var b = document.getElementById('copy'); var t = b.textContent;
-      b.textContent = 'Copied'; setTimeout(function(){ b.textContent = t; }, 1500);
+  function copyEl(id, btnId){
+    var t = document.getElementById(id).textContent;
+    navigator.clipboard.writeText(t).then(function(){
+      var b = document.getElementById(btnId); var orig = b.textContent;
+      b.textContent = 'Copied'; setTimeout(function(){ b.textContent = orig; }, 1200);
     });
-  });
+  }
+  document.getElementById('copy-code').addEventListener('click', function(){ copyEl('code','copy-code'); });
+  document.getElementById('copy-curl').addEventListener('click', function(){ copyEl('curl','copy-curl'); });
   document.getElementById('download').addEventListener('click', function(){
-    var blob = new Blob([json], { type: 'application/json' });
+    var script = '#!/usr/bin/env bash\\nset -euo pipefail\\nif [ -z "\${TESLA_CLIENT_SECRET:-}" ]; then echo "TESLA_CLIENT_SECRET not set" >&2; exit 1; fi\\n' + document.getElementById('curl').textContent + '\\n';
+    var blob = new Blob([script], { type: 'text/x-shellscript' });
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
-    a.href = url; a.download = 'credentials.json';
+    a.href = url; a.download = 'exchange.sh';
     document.body.appendChild(a); a.click();
     setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); }, 0);
   });
@@ -114,31 +144,5 @@ export async function GET(req: NextRequest) {
     return errorPage("State mismatch. The login link expired or was tampered with.");
   }
 
-  let tokens;
-  try {
-    tokens = await exchangeCodeForTokens(code);
-  } catch (e) {
-    return errorPage(`Token exchange failed: ${(e as Error).message}`, 502);
-  }
-
-  const claims = decodeIdToken(tokens.id_token);
-  const email = (claims.email ?? "").toLowerCase();
-
-  if (!email) return errorPage("ID token did not contain an email claim.");
-  if (!config.allowedEmails.includes(email)) {
-    return errorPage(`Email ${email} is not authorized for this app.`, 403);
-  }
-
-  const payload = {
-    client_id: config.clientId,
-    client_secret: config.clientSecret,
-    refresh_token: tokens.refresh_token,
-    audience: config.audience,
-    scope: tokens.scope ?? "",
-    token_endpoint: `${TESLA_FLEET_AUTH_BASE}/token`,
-    issued_at: Math.floor(Date.now() / 1000),
-    email,
-  };
-
-  return successPage(payload, email);
+  return successPage(code);
 }
